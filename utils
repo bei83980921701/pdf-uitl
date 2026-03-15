@@ -1,0 +1,475 @@
+import docx
+import datetime
+import faker
+import random
+import re
+import time
+import qrcode
+import os
+import requests 
+from docx.oxml.ns import qn
+from docx.table import Table
+from docx.text.paragraph import Paragraph
+from docx.shared import Inches
+import pdf417gen
+from PIL import Image, ImageOps
+import io
+import win32com.client
+import pythoncom
+class DocUtils:  # 修改为驼峰命名法
+    def __init__(self, doc, savename, filling=None, size_in_cm=1.8, num=2):
+        self.doc = doc
+        self.filling = filling
+        self.size_in_cm = size_in_cm  # 保存参数，供其他方法使用
+        self.num = num  # 保存参数，供其他方法使用
+        
+        if self.filling is not None:
+            # 执行所有替换
+            for placeholder, value in self.filling.items():
+                self.replace_text_in_doc(placeholder, value)  # 移除了多余的self和doc参数
+                if placeholder.startswith("QR"):
+                    self.replace_qr_code(placeholder, value)  # 移除了多余的self和doc参数，只传入必要的参数
+                if placeholder.startswith("PDF417"):
+                    print(placeholder, value)
+                    self.replace_pdf417_code(placeholder, value)  # 移除了多余的self和doc参数，只传入必要的参数
+                    # 在 __init__ 的循环中添加这两行
+                if placeholder == "PHOTO":
+                    self.replace_photo(value)
+            
+            # 保存文档，确保文件名合法
+            safe_filename = ''.join(c for c in savename if c.isalnum() or c in (' ', '-', '_')).strip()
+            self.doc.save(f"{safe_filename}.docx")  # 使用self.doc而不是doc
+
+# --- 新增方法：专门用于搜索和替换文本框内的内容 ---
+    def replace_text_in_textboxes(self, element_tree, old_text, new_text):
+        """
+        查找指定XML元素树（如文档正文、页眉、页脚）下的所有文本框，
+        并处理其中的段落和表格。
+        """
+        # 查找所有 w:txbxContent 元素 (文本框内容容器)
+        txbx_contents = element_tree.xpath('.//w:txbxContent')
+        
+        for txbx in txbx_contents:
+            # 1. 处理文本框内的段落
+            for p_element in txbx.findall(qn('w:p')):
+                # 将 XML 元素包装成 python-docx 的 Paragraph 对象
+                paragraph = Paragraph(p_element, self.doc)
+                self.replace_text_in_paragraph(paragraph, old_text, new_text)
+            
+            # 2. 处理文本框内的表格 (解决你的核心问题)
+            for tbl_element in txbx.findall(qn('w:tbl')):
+                # 将 XML 元素包装成 python-docx 的 Table 对象
+                table = Table(tbl_element, self.doc)
+                self.replace_text_in_table(table, old_text, new_text)
+    # ----------------------------------------------------
+    def replace_text_in_paragraph(self, paragraph, old_text, new_text):
+        """替换段落中的所有匹配文本，处理占位符可能分散在多个run中的情况"""
+        if old_text not in paragraph.text:
+            return
+            
+        # 标记是否已经执行了简单替换
+        simple_replaced = False
+            
+        # 先尝试简单替换所有匹配的run
+        for run in paragraph.runs:
+            if old_text in run.text:
+                run.text = run.text.replace(old_text, new_text)
+                simple_replaced = True
+        
+        # 如果执行了简单替换，检查是否还有未替换的文本
+        if simple_replaced:
+            # 重新检查段落中是否还有未替换的文本
+            if old_text not in paragraph.text:
+                return  # 所有文本都已替换完成
+        
+        # 如果简单替换未能完全替换，处理占位符分散在多个run中的情况
+        # 收集所有run的文本
+        full_text = ''.join(run.text for run in paragraph.runs)
+        if old_text in full_text:
+            # 计算替换后的文本
+            new_full_text = full_text.replace(old_text, new_text)
+            # 清空所有run并在第一个run中设置新文本
+            paragraph.runs[0].text = new_full_text
+            for i in range(1, len(paragraph.runs)):
+                paragraph.runs[i].text = ''
+
+    def replace_text_in_table(self, table, old_text, new_text):
+        """处理单个表格，包括其中可能包含的嵌套表格"""
+        for row in table.rows:
+            for cell in row.cells:
+                # 替换单元格中的段落文本
+                for paragraph in cell.paragraphs:
+                    self.replace_text_in_paragraph(paragraph, old_text, new_text)
+                # 递归处理单元格中的嵌套表格
+                for nested_table in cell.tables:
+                    self.replace_text_in_table(nested_table, old_text, new_text)
+
+    def replace_text_in_doc(self, old_text, new_text):
+        """在文档中替换指定文本"""
+        # 1. 替换正文中的段落
+        for paragraph in self.doc.paragraphs:
+            self.replace_text_in_paragraph(paragraph, old_text, new_text)
+        
+        # 2. 替换正文中的表格
+        for table in self.doc.tables:
+            self.replace_text_in_table(table, old_text, new_text)
+
+        # 3. [新增] 替换正文中文本框的内容 (包括文本框里的表格)
+        self.replace_text_in_textboxes(self.doc.element, old_text, new_text)
+        
+        # 4. 替换页眉和页脚
+        for section in self.doc.sections:
+            # 页眉
+            for header in [section.header, section.first_page_header, section.even_page_header]:
+                if header.is_linked_to_previous:
+                    continue
+                # 常规内容
+                for paragraph in header.paragraphs:
+                    self.replace_text_in_paragraph(paragraph, old_text, new_text)
+                for table in header.tables:
+                    self.replace_text_in_table(table, old_text, new_text)
+                # [新增] 页眉中的文本框
+                self.replace_text_in_textboxes(header._element, old_text, new_text)
+            
+            # 页脚
+            for footer in [section.footer, section.first_page_footer, section.even_page_footer]:
+                if footer.is_linked_to_previous:
+                    continue
+                # 常规内容
+                for paragraph in footer.paragraphs:
+                    self.replace_text_in_paragraph(paragraph, old_text, new_text)
+                for table in footer.tables:
+                    self.replace_text_in_table(table, old_text, new_text)
+                # [新增] 页脚中的文本框
+                self.replace_text_in_textboxes(footer._element, old_text, new_text)
+    def generate_pdf417_stream(self, code_value, target_width=300, target_height=150, margin=5):
+        """
+        生成 PDF417 并返回二进制流 (BytesIO)
+        """
+        # 1. 生成条码
+        codes = pdf417gen.encode(code_value,security_level=4)
+        img = pdf417gen.render_image(codes,scale=5, padding=0)
+
+        # 2. 调整尺寸
+        content_width = target_width - (margin * 2)
+        content_height = target_height - (margin * 2)
+        img_resized = img.resize((content_width, content_height), resample=Image.Resampling.LANCZOS)
+        
+        final_img = Image.new("RGB", (target_width, target_height), "white")
+        final_img.paste(img_resized, (margin, margin))
+        final_img = final_img.convert("L").point(lambda x: 0 if x < 128 else 255, '1')
+
+        # 3. 保存到内存流 (关键步骤)
+        img_stream = io.BytesIO()
+        final_img.save(img_stream, format="PNG") 
+        img_stream.seek(0) # 指针归零
+        
+        # 调试：确保返回的是 BytesIO，而不是 Image 对象
+        # print(f"Generate Stream Type: {type(img_stream)}") 
+        return img_stream
+
+    def replace_specific_image(self, new_img_stream):
+        """
+        替换文档中标记了特定“可选文字”的图片
+        """
+        # 1. 安全检查：确保传入的是流
+        if not isinstance(new_img_stream, io.BytesIO):
+            print(f"❌ 错误：传入的不是流，而是 {type(new_img_stream)}。正在尝试修复...")
+            if hasattr(new_img_stream, 'save'): # 如果是 PIL Image 对象
+                temp_stream = io.BytesIO()
+                new_img_stream.save(temp_stream, format="PNG")
+                temp_stream.seek(0)
+                new_img_stream = temp_stream
+                print("✅ 已自动将 Image 对象转换为 BytesIO 流")
+            else:
+                raise TypeError(f"无法处理的类型: {type(new_img_stream)}，需要 BytesIO")
+
+        target_found = False
+
+        def iter_doc_elements():
+            for p in self.doc.paragraphs: yield p
+            for table in self.doc.tables:
+                for row in table.rows:
+                    for cell in row.cells:
+                        for p in cell.paragraphs: yield p
+
+        for paragraph in iter_doc_elements():
+            for run in paragraph.runs:
+                drawings = run._element.xpath('.//w:drawing')
+                
+                for drawing in drawings:
+                    docPrs = drawing.xpath('.//wp:docPr')
+                    if docPrs:
+                        docPr = docPrs[0]
+                        descr = docPr.get('descr', '')
+                        title = docPr.get('title', '')
+                        
+                        if "PDF417" in descr or "PDF417" in title:
+                            print(f"找到目标图片 (Descr: {descr})，正在替换...")
+                            
+                            blips = drawing.xpath('.//a:blip')
+                            if not blips: continue
+                            blip = blips[0]
+
+                            # --- 核心修复区域 ---
+                            try:
+                                # 获取结果 (通常是一个元组)
+                                result = run.part.get_or_add_image(new_img_stream)
+                                
+                                # 调试打印：看看返回的到底是什么
+                                print(f"get_or_add_image 返回类型: {type(result)}, 内容: {result}")
+
+                                new_relation_id = None
+
+                                # 智能查找：遍历元组，找到那个是字符串并且以 "rId" 开头的元素
+                                if isinstance(result, (tuple, list)):
+                                    for item in result:
+                                        if isinstance(item, str) and item.startswith("rId"):
+                                            new_relation_id = item
+                                            break
+                                        # 备用：如果没找到 rId 开头的，找任意一个字符串
+                                        elif isinstance(item, str):
+                                            new_relation_id = item
+                                
+                                # 如果结果本身就是字符串（极少见）
+                                elif isinstance(result, str):
+                                    new_relation_id = result
+
+                                # 最后的防线
+                                if not new_relation_id:
+                                    print(f"❌ 无法从返回值中解析出 rId。返回值结构: {result}")
+                                    continue # 跳过这张图
+
+                            except Exception as e:
+                                print(f"❌ 获取图片ID失败: {e}")
+                                # 尝试重置流指针，以防下次重试
+                                new_img_stream.seek(0)
+                                return
+
+                            # 确保 new_relation_id 是字符串
+                            if not isinstance(new_relation_id, str):
+                                print(f"❌ 严重错误: 解析出的 ID 依然不是字符串，而是 {type(new_relation_id)}")
+                                return
+
+                            # 修改 XML
+                            embed_attr = qn('r:embed')
+                            blip.set(embed_attr, new_relation_id)
+                            
+                            print(f"✅ 替换成功! 新ID: {new_relation_id}")
+                            return
+
+
+        print(f"WARNING: 未找到标记为 PDF417 的图片")
+
+    def replace_pdf417_code(self, placeholder, code_value):
+        """
+        主入口函数
+        """
+        try:
+            print(f"准备生成条码: {code_value}")
+            
+            # 1. 生成内存流
+            # 现在 generate_pdf417_stream 有 self 参数了，这里调用就不会报错了
+            pdf417_stream = self.generate_pdf417_stream(code_value)
+
+            # 2. 传入流进行替换
+            self.replace_specific_image(pdf417_stream)
+
+            # 这里的 os.remove 代码已经不需要了，因为我们没有生成 temp_pdf417.png
+
+        except Exception as e:
+            # 打印详细错误堆栈，方便调试
+            import traceback
+            traceback.print_exc()
+            print(f"替换PDF417码时发生错误: {e}")
+
+
+
+
+    def replace_qr_code(self, placeholder, code_value):
+        """
+        替换 Word 文档单元格内的QR码图片
+        :param placeholder: 占位符文本
+        :param code_value: QR 码的值
+        """
+        temp_qr_path = "temp_qr.png"
+
+        try:
+            # 生成新的 QR 码图片
+            qr = qrcode.QRCode(
+                version=1,
+                error_correction=qrcode.constants.ERROR_CORRECT_L,
+                box_size=10,
+                border=4,
+            )
+            qr.add_data(code_value)
+            qr.make(fit=True)
+            img = qr.make_image(fill_color="black", back_color="white")
+            temp_qr_path = "temp_qr.png"
+            img.save(temp_qr_path)
+
+            # 将厘米转换为英寸，1 英寸 = 2.54 厘米
+            size_in_inches = self.size_in_cm / 2.54
+
+            img_count = 0
+            # 遍历文档中的所有表格
+            for table in self.doc.tables:
+                for row in table.rows:
+                    for cell in row.cells:
+                        for paragraph in cell.paragraphs:
+                            # 遍历段落中的所有运行对象
+                            for run in paragraph.runs:
+                                # 查找包含图片的运行对象
+                                if run._element.xpath('.//w:drawing'):
+                                    img_count += 1
+                                    if img_count == self.num:
+                                        # 清空段落内容
+                                        paragraph.clear()
+                                        # 插入新的 QR 码图片，并指定宽度和高度
+                                        new_run = paragraph.add_run()
+                                        new_run.add_picture(temp_qr_path, 
+                                            width=docx.shared.Inches(size_in_inches), 
+                                            height=docx.shared.Inches(size_in_inches))
+                                        # 找到图片后，删除临时文件并返回
+                                        os.remove(temp_qr_path)
+                                        return
+
+            # 如果没有找到指定序号的图片，删除临时文件
+            if os.path.exists(temp_qr_path):
+                os.remove(temp_qr_path)
+        except Exception as e:
+            print(f"替换QR码时发生错误: {e}")
+            # 确保临时文件被删除
+            if os.path.exists(temp_qr_path):
+                os.remove(temp_qr_path)
+    def replace_photo(self, image_source):
+        """
+        主入口：替换可选文字为 "PHOTO" 的图片
+        :param image_source: 图片的本地路径或 URL 链接
+        """
+        try:
+            # 1. 处理图片来源（URL 或 本地路径）
+            if image_source.startswith('http'):
+                print(f"正在从 URL 下载图片: {image_source}")
+                response = requests.get(image_source, timeout=10)
+                response.raise_for_status()
+                img_stream = io.BytesIO(response.content)
+            else:
+                if not os.path.exists(image_source):
+                    print(f"❌ 错误：本地图片路径不存在: {image_source}")
+                    return
+                with open(image_source, 'rb') as f:
+                    img_stream = io.BytesIO(f.read())
+
+            # 2. 调用核心替换逻辑，目标标识为 "PHOTO"
+            self._execute_image_replacement("PHOTO", img_stream)
+
+        except Exception as e:
+            print(f"替换 PHOTO 时发生错误: {e}")
+
+    def _execute_image_replacement(self, target_alt_text, new_img_stream):
+        """
+        核心逻辑：遍历文档（含正文、表格、文本框）寻找特定可选文字并替换
+        """
+        # 获取所有可能的元素范围
+        def iter_paragraphs():
+            for p in self.doc.paragraphs: yield p
+            for table in self.doc.tables:
+                for row in table.rows:
+                    for cell in row.cells:
+                        for p in cell.paragraphs: yield p
+            # 检查文本框内容
+            txbx_contents = self.doc.element.xpath('.//w:txbxContent')
+            for txbx in txbx_contents:
+                for p_element in txbx.findall(qn('w:p')):
+                    yield Paragraph(p_element, self.doc)
+
+        found = False
+        for paragraph in iter_paragraphs():
+            for run in paragraph.runs:
+                # 寻找 XML 中的 drawing 节点
+                drawings = run._element.xpath('.//w:drawing')
+                for drawing in drawings:
+                    docPrs = drawing.xpath('.//wp:docPr')
+                    if not docPrs: continue
+                    
+                    docPr = docPrs[0]
+                    # 检查 可选文字 (descr) 或 标题 (title)
+                    descr = docPr.get('descr', '')
+                    title = docPr.get('title', '')
+
+                    if target_alt_text in descr or target_alt_text in title:
+                        print(f"🎯 找到目标图片占位符 [{target_alt_text}]，正在执行替换...")
+                        
+                        blips = drawing.xpath('.//a:blip')
+                        if not blips: continue
+                        blip = blips[0]
+
+                        # 将新图片添加到文档零件库中
+                        # get_or_add_image 在不同版本 docx 中返回结构略有不同，采用你之前的修复逻辑
+                        result = run.part.get_or_add_image(new_img_stream)
+                        
+                        new_rid = None
+                        if isinstance(result, (tuple, list)):
+                            for item in result:
+                                if isinstance(item, str) and item.startswith("rId"):
+                                    new_rid = item
+                                    break
+                        elif isinstance(result, str):
+                            new_rid = result
+
+                        if new_rid:
+                            blip.set(qn('r:embed'), new_rid)
+                            print(f"✅ 图片 {target_alt_text} 替换成功！")
+                            found = True
+                        
+        if not found:
+            print(f"⚠️ 警告：文档中未找到可选文字为 '{target_alt_text}' 的图片占位符")
+
+def download_image(url, save_path):
+    """
+    从URL下载图片并保存到指定路径
+    :param url: 图片URL
+    :param save_path: 保存路径
+    """
+    try:
+        response = requests.get(url, stream=True)
+        response.raise_for_status()
+        with open(save_path, 'wb') as f:
+            for chunk in response.iter_content(chunk_size=8192):
+                f.write(chunk)
+        print(f"图片已成功保存到 {save_path}")
+        return save_path
+    except requests.RequestException as e:
+        print(f"下载图片时发生错误: {e}")
+
+def docx_to_pdf(docx_path, pdf_path):
+    """
+    将DOCX文件转换为PDF文件
+    :param docx_path: DOCX文件路径
+    :param pdf_path: PDF文件保存路径
+    :return: 是否转换成功
+    """
+    try:
+        pythoncom.CoInitialize()
+        word = win32com.client.Dispatch('Word.Application')
+        word.Visible = False
+        word.DisplayAlerts = False
+        
+        doc = word.Documents.Open(docx_path)
+        doc.SaveAs(pdf_path, FileFormat=17)  # 17是PDF格式
+        doc.Close()
+        word.Quit()
+        pythoncom.CoUninitialize()
+        
+        return True
+    except Exception as e:
+        print(f"DOCX转PDF时发生错误: {e}")
+        return False
+
+class CardUtils:
+    def __init__(self, template, size_in_cm=2.5, num=1):
+        self.doc = docx.Document(template)
+        self.size_in_cm = size_in_cm
+        self.num = num
+
